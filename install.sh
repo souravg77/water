@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Claudetoons watermark remover - installer for Ubuntu 22.04 / 24.04 (also Debian 12).
+#
+#   sudo ./install.sh --domain wm.example.com           # real HTTPS certificate (Let's Encrypt), recommended
+#   sudo ./install.sh                                   # no domain: HTTPS on the server's IP, self-signed
+#
+# Options:  --domain NAME   --password PASS   --port 8090   --keep-days 7
+# Re-running it upgrades the app and keeps your password/jobs.
+set -euo pipefail
+
+DOMAIN=""; PASSWORD=""; PORT=8090; KEEP=7
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --domain) DOMAIN="$2"; shift 2;;
+    --password) PASSWORD="$2"; shift 2;;
+    --port) PORT="$2"; shift 2;;
+    --keep-days) KEEP="$2"; shift 2;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0;;
+    *) echo "unknown option $1"; exit 1;;
+  esac
+done
+[ "$(id -u)" = 0 ] || { echo "Please run with sudo"; exit 1; }
+SRC="$(cd "$(dirname "$0")" && pwd)"
+APP=/opt/wmtool; DATA=/var/lib/wmtool; ETC=/etc/wmtool
+
+echo "==> Installing system packages (ffmpeg, python, caddy)"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq ffmpeg python3 python3-venv python3-pip curl ca-certificates gnupg debian-keyring \
+  debian-archive-keyring apt-transport-https >/dev/null
+if ! command -v caddy >/dev/null; then
+  if ! apt-get install -y -qq caddy >/dev/null 2>&1; then
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+    apt-get update -qq && apt-get install -y -qq caddy >/dev/null
+  fi
+fi
+ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx265 || { echo "ffmpeg has no libx265 encoder"; exit 1; }
+
+echo "==> Installing the app to $APP"
+id wmtool >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin wmtool
+mkdir -p "$APP" "$DATA/jobs" "$ETC"
+rm -rf "$APP/wmtool"; cp -r "$SRC/wmtool" "$APP/"; cp "$SRC/requirements.txt" "$APP/"
+find "$APP" -name __pycache__ -prune -exec rm -rf {} +
+[ -x "$APP/venv/bin/python" ] || python3 -m venv "$APP/venv"
+"$APP/venv/bin/pip" install -q --upgrade pip
+"$APP/venv/bin/pip" install -q -r "$APP/requirements.txt"
+chown -R wmtool:wmtool "$DATA"
+
+cat > /usr/local/bin/wmtool <<EOF
+#!/bin/sh
+PYTHONPATH="$APP" exec "$APP/venv/bin/python" -m wmtool "\$@"
+EOF
+chmod 755 /usr/local/bin/wmtool
+
+echo "==> Settings in $ETC/wmtool.env"
+if [ ! -f "$ETC/wmtool.env" ]; then
+  if [ -z "$PASSWORD" ]; then
+    read -r -s -p "Choose a login password for the web page: " PASSWORD; echo
+  fi
+  [ ${#PASSWORD} -ge 8 ] || { echo "Password must be at least 8 characters"; exit 1; }
+  umask 077
+  cat > "$ETC/wmtool.env" <<EOF
+WMTOOL_PASSWORD=$PASSWORD
+WMTOOL_SECRET=$(head -c 32 /dev/urandom | base64 | tr -d '\n=+/')
+WMTOOL_DATA=$DATA
+WMTOOL_PORT=$PORT
+WMTOOL_KEEP_DAYS=$KEEP
+EOF
+  chown root:wmtool "$ETC/wmtool.env"; chmod 640 "$ETC/wmtool.env"
+elif [ -n "$PASSWORD" ]; then
+  sed -i "s|^WMTOOL_PASSWORD=.*|WMTOOL_PASSWORD=$PASSWORD|" "$ETC/wmtool.env"
+fi
+PORT=$(grep -E '^WMTOOL_PORT=' "$ETC/wmtool.env" | cut -d= -f2)
+
+echo "==> systemd service"
+cat > /etc/systemd/system/wmtool.service <<EOF
+[Unit]
+Description=Claudetoons watermark remover (web app)
+After=network.target
+
+[Service]
+User=wmtool
+Group=wmtool
+WorkingDirectory=$APP
+EnvironmentFile=$ETC/wmtool.env
+ExecStart=$APP/venv/bin/python -m wmtool.web
+Restart=on-failure
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=$DATA
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now wmtool >/dev/null
+systemctl restart wmtool
+
+echo "==> HTTPS (Caddy)"
+if [ -z "$DOMAIN" ]; then
+  IP=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
+  SITE="https://$IP"; TLS="tls internal"
+else
+  SITE="$DOMAIN"; TLS=""
+fi
+if [ -f /etc/caddy/Caddyfile ] && ! grep -q "wmtool" /etc/caddy/Caddyfile; then
+  cp /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.before-wmtool.$(date +%s)"
+fi
+cat > /etc/caddy/Caddyfile <<EOF
+# wmtool - Claudetoons watermark remover
+$SITE {
+	$TLS
+	encode gzip
+	request_body {
+		max_size 4GB
+	}
+	reverse_proxy 127.0.0.1:$PORT {
+		transport http {
+			read_timeout 30m
+			write_timeout 30m
+		}
+	}
+}
+EOF
+systemctl enable --now caddy >/dev/null
+systemctl reload caddy || systemctl restart caddy
+
+if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+  ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null
+fi
+
+sleep 2
+if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null; then
+  echo
+  echo "Done. Open: $SITE"
+  [ -z "$DOMAIN" ] && echo "(No domain given, so the browser will warn about the certificate once; choose 'Advanced > Proceed'.)"
+  echo "Command line:  wmtool clean input.mp4 [output.mp4] [--logo]"
+else
+  echo "The app did not start. See: journalctl -u wmtool -n 50"; exit 1
+fi
