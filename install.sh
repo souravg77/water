@@ -35,7 +35,25 @@ if ! command -v caddy >/dev/null; then
     apt-get update -qq && apt-get install -y -qq caddy >/dev/null
   fi
 fi
-ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx265 || { echo "ffmpeg has no libx265 encoder"; exit 1; }
+# Need an ffmpeg with libx265 (HEVC). Check without a pipe (grep -q + pipefail gives false failures).
+has_x265() { local e; e=$("$1" -hide_banner -encoders 2>/dev/null || true); [[ "$e" == *libx265* ]]; }
+FFBIN=""
+if command -v ffmpeg >/dev/null && has_x265 "$(command -v ffmpeg)" && command -v ffprobe >/dev/null; then
+  FFBIN=""   # system ffmpeg is fine
+else
+  echo "==> System ffmpeg lacks libx265, installing a static ffmpeg build into /opt/wmtool/bin"
+  case "$(uname -m)" in x86_64) ARCH=amd64;; aarch64|arm64) ARCH=arm64;; *) echo "unsupported CPU $(uname -m)"; exit 1;; esac
+  apt-get install -y -qq xz-utils >/dev/null
+  T=$(mktemp -d)
+  curl -fL --retry 3 -o "$T/ff.tar.xz" "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-$ARCH-static.tar.xz"
+  tar xJf "$T/ff.tar.xz" -C "$T"
+  mkdir -p /opt/wmtool/bin
+  install -m 755 "$T"/ffmpeg-*-static/ffmpeg "$T"/ffmpeg-*-static/ffprobe /opt/wmtool/bin/
+  rm -rf "$T"
+  has_x265 /opt/wmtool/bin/ffmpeg || { echo "static ffmpeg also lacks libx265"; exit 1; }
+  FFBIN=/opt/wmtool/bin
+fi
+SVC_PATH="${FFBIN:+$FFBIN:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 echo "==> Installing the app to $APP"
 id wmtool >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin wmtool
@@ -49,7 +67,7 @@ chown -R wmtool:wmtool "$DATA"
 
 cat > /usr/local/bin/wmtool <<EOF
 #!/bin/sh
-PYTHONPATH="$APP" exec "$APP/venv/bin/python" -m wmtool "\$@"
+PATH="$SVC_PATH" PYTHONPATH="$APP" exec "$APP/venv/bin/python" -m wmtool "\$@"
 EOF
 chmod 755 /usr/local/bin/wmtool
 
@@ -84,6 +102,7 @@ User=wmtool
 Group=wmtool
 WorkingDirectory=$APP
 EnvironmentFile=$ETC/wmtool.env
+Environment=PATH=$SVC_PATH
 ExecStart=$APP/venv/bin/python -m wmtool.web
 Restart=on-failure
 Nice=5
@@ -135,7 +154,7 @@ EOF
 systemctl enable --now caddy >/dev/null
 systemctl reload caddy || systemctl restart caddy
 
-if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+if command -v ufw >/dev/null && [[ "$(ufw status 2>/dev/null)" == *"Status: active"* ]]; then
   ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null
 fi
 
