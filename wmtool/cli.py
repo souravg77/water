@@ -15,12 +15,16 @@ def _opts(a):
 
 
 def _out_for(src, outdir=None):
-    base = os.path.splitext(os.path.basename(src))[0] + "-claudetoons.mp4"
+    from . import image
+    if image.is_image(src):
+        base = os.path.splitext(os.path.basename(src))[0] + "-no-watermark" + image.out_ext(src)
+    else:
+        base = os.path.splitext(os.path.basename(src))[0] + "-claudetoons.mp4"
     return os.path.join(outdir or os.path.dirname(os.path.abspath(src)), base)
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="wmtool", description="Remove the Gemini sparkle watermark from a video clip.")
+    p = argparse.ArgumentParser(prog="wmtool", description="Remove the Gemini sparkle watermark from a video or image.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp):
@@ -47,6 +51,14 @@ def main(argv=None):
 
     try:
         if a.cmd == "detect":
+            from . import image
+            if image.is_image(a.src):
+                import numpy as np
+                from PIL import Image
+                marks = image.detect(np.asarray(Image.open(a.src).convert("RGB")).astype(float))
+                print(json.dumps([{"cx": int(x), "cy": int(y), "r": int(r), "match": round(float(sc), 2)}
+                                  for x, y, r, sc in marks], indent=2))
+                return 0 if marks else 2
             info = engine.probe(a.src)
             det, _ = engine.detect(info)
             print(json.dumps(det.summary(), indent=2))
@@ -65,7 +77,7 @@ def main(argv=None):
             while True:
                 for n in sorted(os.listdir(a.inbox)):
                     f = os.path.join(a.inbox, n)
-                    if not os.path.isfile(f) or not n.lower().endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm")):
+                    if not os.path.isfile(f) or not n.lower().endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm", ".png", ".jpg", ".jpeg", ".webp")):
                         continue
                     s1 = os.path.getsize(f)
                     time.sleep(2)

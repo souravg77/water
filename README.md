@@ -1,7 +1,7 @@
 # Claudetoons Watermark Remover
 
-A self-hosted tool for your Ubuntu server. You upload a Gemini clip, it finds the sparkle watermark automatically,
-removes it, and gives you back a clean MP4. It can also add The Claudetoons logo badge (20% opacity, bottom-right),
+A self-hosted tool for your Ubuntu server. You upload a Gemini clip **or image**, it finds the sparkle watermark
+automatically, removes it, and gives you back a clean MP4 (or the image in its own format). It can also add The Claudetoons logo badge (20% opacity, bottom-right),
 which is the same "logo-only finish" we've been doing by hand.
 
 You can use it two ways:
@@ -25,6 +25,15 @@ You can use it two ways:
    - Under 30 MB with 2-pass HEVC by default (the `hvc1` tag plays on phones, YouTube and Facebook). It uses
      only as many bits as help, so short clips don't come out bloated.
    - Original audio is copied untouched.
+
+## Images
+
+PNG, JPEG and WebP images work too, from the same upload box or `wmtool clean picture.png`. The tool finds the
+sparkle near the bottom-right corner, including images that carry two sparkles, and fits its exact shape and
+opacity. Where there is real texture underneath, like sand, a road or hair, it recovers that texture. On flat or
+very dark backgrounds it fills the spot smoothly and adds matching grain. The output keeps the same size and format.
+In a PNG, only the pixels around the sparkle change. A JPEG is re-saved with its original quality settings. The
+logo option only applies to videos.
 
 ## Install (Ubuntu 22.04 or 24.04)
 
@@ -58,6 +67,7 @@ Clips are processed one at a time. Finished clips are kept for 7 days, then dele
 
 ```bash
 wmtool clean clip.mp4                       # -> clip-claudetoons.mp4 next to it
+wmtool clean picture.png                    # -> picture-no-watermark.png
 wmtool clean clip.mp4 out.mp4 --logo        # also add the 20% logo badge
 wmtool clean clip.mp4 --logo --opacity 35   # stronger logo
 wmtool clean clip.mp4 --codec h264          # H.264 instead of HEVC
@@ -86,7 +96,8 @@ You can use `--codec h264` for faster encodes.
 
 ## Files
 
-- `wmtool/engine.py` handles detection, removal, the logo and encoding
+- `wmtool/engine.py` handles detection, removal, the logo and encoding for videos
+- `wmtool/image.py` handles detection and removal for still images
 - `wmtool/web.py` is the web app (Flask + waitress, password login, job queue)
 - `wmtool/cli.py` is the command line
 - `install.sh` is the one-step installer (systemd service + Caddy HTTPS)

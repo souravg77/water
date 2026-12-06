@@ -93,7 +93,11 @@ def worker():
         try:
             opt = engine.Options(remove=j["remove"], logo=j["logo"], logo_opacity=j["opacity"] / 100,
                                  max_mb=j["max_mb"], codec=j.get("codec", "auto"))
-            res = engine.process(os.path.join(d, "input"), os.path.join(d, "output.mp4"), opt, log=log,
+            from . import image as _img
+            src = os.path.join(d, "input")
+            out_name = "output" + (_img.out_ext(src) if _img.is_image(src) else ".mp4")
+            _update(jid, out=out_name, kind="image" if out_name != "output.mp4" else "video")
+            res = engine.process(src, os.path.join(d, out_name), opt, log=log,
                                  progress=prog)
             det = res.get("detection") or {}
             _update(jid, state="done", progress=1, finished=time.time(), size_mb=res["size_mb"],
@@ -191,7 +195,7 @@ def upload():
     d = os.path.join(JOBS, jid)
     os.makedirs(d)
     f.save(os.path.join(d, "input"))
-    name = re.sub(r"[^\w.\- ]", "_", os.path.basename(f.filename))[:120] or "clip.mp4"
+    name = re.sub(r"[^\w.\- ]", "_", os.path.basename(f.filename))[:120] or "file"
     try:
         opacity = min(100.0, max(1.0, float(request.form.get("opacity", 20))))
         max_mb = min(2000.0, max(5.0, float(request.form.get("max_mb", 29))))
@@ -223,11 +227,17 @@ def jobs():
 @app.route("/api/jobs/<jid>/download")
 def download(jid):
     j = _load(jid)
-    p = os.path.join(_jdir(jid), "output.mp4")
+    out = (j or {}).get("out", "output.mp4")
+    if out not in ("output.mp4", "output.png", "output.jpg", "output.webp", "output.bmp", "output.tif"):
+        abort(404)
+    p = os.path.join(_jdir(jid), out)
     if not j or j["state"] != "done" or not os.path.exists(p):
         abort(404)
-    base = os.path.splitext(j["name"])[0] + "-claudetoons.mp4"
-    return send_file(p, as_attachment=request.args.get("view") != "1", download_name=base, mimetype="video/mp4",
+    ext = os.path.splitext(out)[1]
+    base = os.path.splitext(j["name"])[0] + ("-claudetoons" if ext == ".mp4" else "-no-watermark") + ext
+    mt = {".mp4": "video/mp4", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp",
+          ".bmp": "image/bmp", ".tif": "image/tiff"}[ext]
+    return send_file(p, as_attachment=request.args.get("view") != "1", download_name=base, mimetype=mt,
                      conditional=True)
 
 
@@ -268,13 +278,13 @@ INDEX_HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewpo
 <title>Watermark Remover</title><style>""" + _CSS + """</style></head><body><main>
 <div class=row><h1>Watermark Remover</h1><a class="btn sec" href="/logout">Log out</a></div>
 <div class=card>
- <div id=drop>Tap to choose clips, or drop them here<input id=file type=file accept="video/*" multiple hidden></div>
+ <div id=drop>Tap to choose videos or images, or drop them here<input id=file type=file accept="video/*,image/*" multiple hidden></div>
  <label><input type=checkbox id=remove checked> Remove the Gemini watermark</label>
- <label><input type=checkbox id=logo> Add The Claudetoons logo, opacity <input type=number id=opacity value=20 min=1 max=100>%</label>
+ <label><input type=checkbox id=logo> Add The Claudetoons logo (videos), opacity <input type=number id=opacity value=20 min=1 max=100>%</label>
  <label>Keep file under <input type=number id=maxmb value=29 min=5 max=2000> MB</label>
  <div id=up class=mut></div>
 </div>
-<div class=card><div class=row><b>Clips</b><span class=mut>Results are kept for 7 days</span></div><div id=jobs class=mut>Loading...</div></div>
+<div class=card><div class=row><b>Your files</b><span class=mut>Results are kept for 7 days</span></div><div id=jobs class=mut>Loading...</div></div>
 </main><script>
 const $=id=>document.getElementById(id), H={'X-Requested-With':'wmtool'};
 const drop=$('drop'), file=$('file');
@@ -296,10 +306,10 @@ async function load(){const r=await fetch('/api/jobs');if(r.status==401){locatio
  const st=j.state=='running'?'Working '+p+'%':j.state=='queued'?'Waiting in line':j.state=='done'?'Done, '+j.size_mb+' MB':'Failed: '+esc(j.error||'');
  return `<div class=job><div class=row><span class=name>${esc(j.name)}</span><span class="${j.state}">${st}</span></div>
  ${j.state=='running'||j.state=='queued'?`<div class=bar><i style="width:${p}%"></i></div>`:''}
- <div class="row mut"><span>${j.remove?'Watermark removed':'No removal'}${j.logo?' + logo '+j.opacity+'%':''}${j.note?' ('+esc(j.note)+')':''}</span>
+ <div class="row mut"><span>${j.remove?'Watermark removed':'No removal'}${j.logo&&j.kind!='image'?' + logo '+j.opacity+'%':''}${j.note?' ('+esc(j.note)+')':''}</span>
  <span>${j.state=='done'?`<a class="btn" href="/api/jobs/${j.id}/download">Download</a> <button class=sec onclick="pv('${j.id}')">Preview</button>`:''}
  ${j.state!='running'?` <button class=sec onclick="del('${j.id}')">Delete</button>`:''} <a class=mut href="/api/jobs/${j.id}/log" target=_blank>log</a></span></div>
- ${open[j.id]?`<video controls playsinline src="/api/jobs/${j.id}/download?view=1"></video>`:''}</div>`}).join(''):'No clips yet.'}
+ ${open[j.id]?(j.kind=='image'?`<img style="width:100%;border-radius:10px;margin-top:6px" src="/api/jobs/${j.id}/download?view=1">`:`<video controls playsinline src="/api/jobs/${j.id}/download?view=1"></video>`):''}</div>`}).join(''):'No clips yet.'}
 function pv(id){open[id]=!open[id];load()}
 async function del(id){await fetch('/api/jobs/'+id+'/delete',{method:'POST',headers:H});load()}
 load();setInterval(()=>{if(!Object.values(open).some(Boolean))load()},3000);

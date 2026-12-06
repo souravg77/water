@@ -536,6 +536,18 @@ def manual_detection(info: Info, box) -> Detection:
 
 
 def process(src: str, dst: str, opt: Options, log=print, progress=None) -> dict:
+    from . import image
+    if image.is_image(src):
+        if opt.logo:
+            log("note: the logo option is only used for videos; images just get the watermark removed")
+        res = image.process_image(src, dst, log=log, box=opt.box)
+        if progress:
+            progress(1.0)
+        return res
+    return _process_video(src, dst, opt, log, progress)
+
+
+def _process_video(src: str, dst: str, opt: Options, log=print, progress=None) -> dict:
     info = probe(src)
     if info.width % 2 or info.height % 2:
         raise WMError("odd frame size not supported")
