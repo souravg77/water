@@ -15,6 +15,9 @@ You can use it two ways:
    its surroundings, and matches a 4-point star shape at many sizes. It works for the small sparkle (1080p/1440p),
    the big 720p one, rotated phone recordings and still scenes. If it ever can't find it, it falls back to the usual
    Gemini spot, and you can pass `--box x,y,w,h` by hand.
+   It checks the clip in 5-second pieces, so a video joined from several Gemini clips works even when the
+   sparkle changes size or position. Then it checks frame by frame and only touches frames where the sparkle
+   is really there, so parts without a sparkle are left alone.
 2. **Removes it cleanly.** It learns the sparkle's exact transparency from the clip itself, undoes it in the
    middle of the star so the real picture underneath comes back, and smoothly fills the soft edge and the faint
    dark rim. On flat backgrounds like sky or walls it uses the smooth fill only, so no ghost is left behind.

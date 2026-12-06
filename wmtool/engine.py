@@ -133,9 +133,11 @@ def _grab(info: Info, t: float, crop=None):
     return _split(b[: w * h * 3 // 2], w, h)
 
 
-def _samples(info: Info, crop, n=40):
-    span = max(info.duration - 0.2, 0.1)
-    ts = [0.1 + span * (i + 0.5) / n for i in range(n)]
+def _samples(info: Info, crop, n=40, t0=None, t1=None):
+    a = 0.1 if t0 is None else t0
+    b = (info.duration - 0.1) if t1 is None else t1
+    span = max(b - a, 0.1)
+    ts = [a + span * (i + 0.5) / n for i in range(n)]
     with ThreadPoolExecutor(max(2, min(8, os.cpu_count() or 2))) as ex:
         out = [f for f in ex.map(lambda t: _grab(info, t, crop), ts) if f is not None]
     if len(out) < 5:
@@ -177,7 +179,7 @@ def _star(R, p=0.6):
     return (np.abs(x) ** p + np.abs(y) ** p) <= 1
 
 
-def detect(info: Info, nsamples=40, region=(0.5, 0.65)) -> tuple[Detection, list]:
+def detect(info: Info, nsamples=40, region=(0.5, 0.65), t0=None, t1=None) -> tuple[Detection, list]:
     """Find the sparkle: a static, brighter-than-surroundings, 4-point-star shape in the lower-right area.
 
     1. average the local high-pass ("brighter than neighbours") over frames spread across the clip:
@@ -189,7 +191,7 @@ def detect(info: Info, nsamples=40, region=(0.5, 0.65)) -> tuple[Detection, list
     x0 = int(W * region[0]) // 2 * 2
     y0 = int(H * region[1]) // 2 * 2
     crop = (W - x0, H - y0, x0, y0)
-    frames = _samples(info, crop, nsamples)
+    frames = _samples(info, crop, nsamples, t0, t1)
     Y = np.stack([f[0] for f in frames]).astype(np.float32)
     r = max(4, W // 60)
     E = np.stack([y - _boxblur(y, r) for y in Y])
@@ -303,6 +305,8 @@ class Model:
     solver_c: object
     quality: float
     ring: np.ndarray = None
+    core_sel: np.ndarray = None
+    ring_sel: np.ndarray = None
 
 
 class _Harmonic:
@@ -341,9 +345,21 @@ class _Harmonic:
         return out
 
 
-def estimate(info: Info, det: Detection, frames=None, nsamples=40) -> Model:
+def estimate(info: Info, det: Detection, frames=None, nsamples=40, ranges=None) -> Model:
     wx, wy, ww, wh = det.win
-    fr = _samples(info, (ww, wh, wx, wy), nsamples)
+    if ranges:
+        tot = sum(b - a for a, b in ranges)
+        fr = []
+        for a, b in ranges:
+            k = max(3, int(round(nsamples * (b - a) / max(tot, 1e-6))))
+            try:
+                fr += _samples(info, (ww, wh, wx, wy), k, a, b)
+            except WMError:
+                pass
+        if len(fr) < 5:
+            fr = _samples(info, (ww, wh, wx, wy), nsamples)
+    else:
+        fr = _samples(info, (ww, wh, wx, wy), nsamples)
     Y = np.stack([f[0] for f in fr]).astype(np.float32)
     mask, core = det.mask, det.core
     hy = _Harmonic(mask)
@@ -375,15 +391,18 @@ def estimate(info: Info, det: Detection, frames=None, nsamples=40) -> Model:
     calpha = a.reshape(wh // 2, 2, ww // 2, 2).mean(axis=(1, 3))
     cw = w.reshape(wh // 2, 2, ww // 2, 2).min(axis=(1, 3))
     ring = ndimage.binary_dilation(mask, iterations=max(3, int(edge * 2))) & ~mask
+    core_sel = a > 0.5 * a.max() if a.max() > 0 else core
     return Model(det.win, mask, a.astype(np.float32), float(L), w.astype(np.float32),
-                 cmask, calpha.astype(np.float32), cw.astype(np.float32), hy, _Harmonic(cmask), quality, ring)
+                 cmask, calpha.astype(np.float32), cw.astype(np.float32), hy, _Harmonic(cmask), quality, ring,
+                 core_sel, mask.copy())
 
 
-def clean_window(m: Model, y, u, v):
-    """y,u,v: window planes (uint8). Returns cleaned planes (uint8)."""
+def clean_window(m: Model, y, u, v, scale=1.0):
+    """y,u,v: window planes (uint8). scale: sparkle strength in this frame (1 = full, <1 = fading in/out)."""
     yf = y.astype(np.float32)
     fill = m.solver_y.fill(yf)
-    unb = (yf - m.alpha * m.L) / (1 - m.alpha)
+    al = m.alpha * scale
+    unb = (yf - al * m.L) / (1 - al)
     # keep the un-blended texture but take the brightness level from the smooth fill:
     # removes any leftover light/dark "ghost" of the sparkle when the opacity estimate is a bit off
     detail = unb - fill
@@ -403,13 +422,103 @@ def clean_window(m: Model, y, u, v):
     for c in (u, v):
         cf = c.astype(np.float32)
         cfill = m.solver_c.fill(cf)
-        cd = (cf - m.calpha * 128.0) / (1 - m.calpha) - cfill
+        ca = m.calpha * scale
+        cd = (cf - ca * 128.0) / (1 - ca) - cfill
         csel = m.cw > 0.5
         if csel.any():
             cd -= np.median(cd[csel])
         oc = np.where(m.cmask, cfill + k * m.cw * np.sign(cd) * np.maximum(np.abs(np.clip(cd, -DETAIL_CLIP / 2, DETAIL_CLIP / 2)) - NOISE_FLOOR / 2, 0), cf)
         res.append(np.clip(oc + 0.5, 0, 255).astype(np.uint8))
     return res
+
+
+def presence(m: Model, y):
+    """How strongly this sparkle is present in one frame's window: ~1 = fully there, ~0 = not there."""
+    yf = y.astype(np.float32)
+    fill = m.solver_y.fill(yf)
+    sel = m.ring_sel
+    pred = (m.alpha * (m.L - fill))[sel]
+    d = (yf - fill)[sel]
+    den = float(np.dot(pred, pred))
+    if den < 1e-6:
+        return 0.0, 0.0
+    r = float(np.dot(d, pred)) / den
+    # shape check: bright content that is not star-shaped (text, highlights) must not count as the sparkle
+    cos = float(np.dot(d, pred)) / (np.sqrt(den) * max(float(np.linalg.norm(d)), 1e-6))
+    return r, cos
+
+
+def find_marks(info: Info, log=print, chunk=5.0):
+    """Clips joined from several Gemini videos can have the sparkle in different places / sizes, or not at
+    all in some parts. Detect per time chunk, then merge chunks that show the same sparkle."""
+    n = max(1, int(round(info.duration / chunk)))
+    edges = [info.duration * i / n for i in range(n + 1)]
+    found = []  # (det, [(t0, t1), ...])
+    for i in range(n):
+        a, b = edges[i] + (0.05 if i == 0 else 0), edges[i + 1] - (0.05 if i == n - 1 else 0)
+        try:
+            det, _ = detect(info, nsamples=16, t0=a, t1=b)
+        except WMError:
+            continue
+        if not det.found:
+            log(f"  {a:5.1f}-{b:5.1f}s: no sparkle")
+            continue
+        log(f"  {a:5.1f}-{b:5.1f}s: sparkle at ({det.cx},{det.cy}) size {det.w}x{det.h} {det.note}")
+        for j, (d, rs) in enumerate(found):
+            # same spot (centres closer than a quarter of the bigger size) = same sparkle, even if one
+            # chunk measured it a bit bigger or smaller
+            if abs(d.cx - det.cx) <= max(4, max(d.w, det.w) // 4) and abs(d.cy - det.cy) <= max(4, max(d.h, det.h) // 4):
+                rs.append((a, b))
+                if det.strength > d.strength and det.mask.sum() >= d.mask.sum() * 0.8:
+                    found[j] = (det, rs)  # keep the cleaner detection, remember all its time ranges
+                break
+        else:
+            found.append((det, [(a, b)]))
+    return found
+
+
+def frame_presence(info: Info, models, log=print):
+    """Per frame and per sparkle model: how much to remove (0 = leave the frame alone, 1 = full)."""
+    out = []
+    for m in models:
+        wx, wy, ww, wh = m.win
+        dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", info.path, "-map", "0:v:0", *_passthrough(),
+                                "-vf", f"crop={ww}:{wh}:{wx}:{wy}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        r, c = [], []
+        while True:
+            b = dec.stdout.read(ww * wh)
+            if len(b) < ww * wh:
+                break
+            ri, ci = presence(m, np.frombuffer(b, np.uint8).reshape(wh, ww))
+            r.append(ri)
+            c.append(ci)
+        dec.wait()
+        r = np.array(r) if r else np.zeros(1)
+        c = np.array(c) if c else np.zeros(1)
+        rs = ndimage.median_filter(r, size=9, mode="nearest")
+        cs = ndimage.median_filter(c, size=9, mode="nearest")
+        strong = (rs > 0.35) & (cs > 0.65)
+        # hysteresis: over busy content (text, edges) the shape match drops, so accept weaker frames
+        # only when they join a run where the sparkle is clearly there
+        weak = (rs > 0.5) & (rs < 2.0) & (cs > 0.4)
+        near = ndimage.binary_dilation(strong, iterations=max(1, int(info.fps_f * 1.5)))
+        on = ndimage.binary_propagation(strong, mask=weak | strong) | (weak & near)
+        # inside one Gemini clip the sparkle never disappears; it only looks absent while it sits over
+        # something bright (a white shoe, text). So close gaps up to 2 s between frames where it is clearly
+        # there. A real change (joined clips) lasts longer than that.
+        gap = max(7, int(info.fps_f * 2))
+        on = ndimage.binary_closing(np.pad(on, gap), structure=np.ones(gap))[gap:-gap] | on
+        lab, n = ndimage.label(on)
+        for i in range(1, n + 1):  # drop flickers shorter than ~1/5 s
+            if (lab == i).sum() < max(4, info.fps_f / 5):
+                on[lab == i] = False
+        if os.environ.get("WMTOOL_DEBUG"):
+            np.save(os.environ["WMTOOL_DEBUG"] + f"_{len(out)}.npy", np.stack([r, c, rs, cs, on]))
+        scale = on.astype(np.float32)
+        out.append(scale)
+        log(f"  sparkle at {m.win[:2]}: present in {on.mean() * 100:.0f}% of frames")
+    return out
 
 
 # ----------------------------------------------------------------------------- badge
@@ -553,20 +662,37 @@ def _process_video(src: str, dst: str, opt: Options, log=print, progress=None) -
         raise WMError("odd frame size not supported")
     log(f"source: {info.width}x{info.height} {info.fps_f:g}fps {info.duration:.1f}s {info.src_pix_fmt} "
         f"range={info.color_range} matrix={info.color_space} codec={info.codec}")
-    model = None
-    det = None
+    models, dets, pres = [], [], []
     if opt.remove:
         if opt.box:
-            det = manual_detection(info, opt.box)
+            dets = [(manual_detection(info, opt.box), None)]
         else:
-            det, _ = detect(info)
-            if not det.found:
-                log("WARNING: " + det.note + "; using the usual Gemini position")
-                det = fallback_detection(info)
-        log(f"watermark at ({det.cx},{det.cy}) size {det.w}x{det.h}  strength {det.strength:.1f} "
-            f"consistency {det.consistency:.2f} {det.note}")
-        model = estimate(info, det)
-        log(f"opacity model: white={model.L:.0f} peak alpha={model.alpha.max():.2f} fit={model.quality:.2f}")
+            log("looking for the watermark through the whole clip:")
+            dets = find_marks(info, log)
+            if not dets:
+                log("WARNING: no sparkle found by auto-detect; trying the usual Gemini position")
+                dets = [(fallback_detection(info), None)]
+        kept = []
+        for det, rs in dets:
+            m = estimate(info, det, ranges=rs)
+            ok = opt.box or (m.alpha.max() >= 0.15 and m.quality >= 0.4)
+            log(f"sparkle ({det.cx},{det.cy}) size {det.w}x{det.h}: white={m.L:.0f} peak alpha={m.alpha.max():.2f} "
+                f"fit={m.quality:.2f}" + ("" if ok else "  -> not a real watermark, ignored"))
+            if ok:
+                models.append(m)
+                kept.append((det, rs))
+        if not models and not opt.box:
+            log("WARNING: no real sparkle confirmed; trying the usual Gemini position")
+            det = fallback_detection(info)
+            m = estimate(info, det)
+            models, kept = [m], [(det, None)]
+        dets = kept
+        if opt.box:
+            pres = [None]
+        else:
+            log("checking frame by frame where each sparkle is visible:")
+            pres = frame_presence(info, models, log)
+    det = dets[0][0] if dets else None
     badge = None
     if opt.logo:
         badge = badge_planes(info, opt.badge, opt.logo_width, opt.logo_opacity, opt.logo_margin)
@@ -609,11 +735,14 @@ def _process_video(src: str, dst: str, opt: Options, log=print, progress=None) -
                     y, u, v = (np.frombuffer(fr, np.uint8, W * H).reshape(H, W),
                                np.frombuffer(fr, np.uint8, W * H // 4, W * H).reshape(H // 2, W // 2),
                                np.frombuffer(fr, np.uint8, W * H // 4, W * H * 5 // 4).reshape(H // 2, W // 2))
-                    if model is not None:
+                    for model, pr in zip(models, pres):
+                        sc = 1.0 if pr is None else float(pr[min(n, len(pr) - 1)])
+                        if sc <= 0:
+                            continue
                         wx, wy, ww, wh = model.win
                         cy_, cu_, cv_ = clean_window(model, y[wy:wy + wh, wx:wx + ww],
                                                      u[wy // 2:(wy + wh) // 2, wx // 2:(wx + ww) // 2],
-                                                     v[wy // 2:(wy + wh) // 2, wx // 2:(wx + ww) // 2])
+                                                     v[wy // 2:(wy + wh) // 2, wx // 2:(wx + ww) // 2], sc)
                         y[wy:wy + wh, wx:wx + ww] = cy_
                         u[wy // 2:(wy + wh) // 2, wx // 2:(wx + ww) // 2] = cu_
                         v[wy // 2:(wy + wh) // 2, wx // 2:(wx + ww) // 2] = cv_
@@ -641,6 +770,6 @@ def _process_video(src: str, dst: str, opt: Options, log=print, progress=None) -
         size = os.path.getsize(dst)
         log(f"done: {dst} {size / 1e6:.1f} MB, {n} frames")
         return {"size_mb": round(size / 1e6, 2), "frames": n, "codec": codec, "kbps": vk,
-                "detection": det.summary() if det else None, "info": asdict(info)}
+                "detection": det.summary() if det else None, "marks": len(models), "info": asdict(info)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
