@@ -26,7 +26,7 @@ APP=/opt/wmtool; DATA=/var/lib/wmtool; ETC=/etc/wmtool
 echo "==> Installing system packages (ffmpeg, python, caddy)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ffmpeg python3 python3-venv python3-pip curl ca-certificates gnupg debian-keyring \
+apt-get install -y -qq ffmpeg python3 python3-venv python3-pip curl iproute2 ca-certificates gnupg debian-keyring \
   debian-archive-keyring apt-transport-https >/dev/null
 if ! command -v caddy >/dev/null; then
   if ! apt-get install -y -qq caddy >/dev/null 2>&1; then
@@ -135,8 +135,31 @@ fi
 if [ -f /etc/caddy/Caddyfile ] && ! grep -q "wmtool" /etc/caddy/Caddyfile; then
   cp /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.before-wmtool.$(date +%s)"
 fi
+systemctl stop caddy 2>/dev/null || true
+# Is a port already taken by another program (apache, nginx, ...)? Then use a free alternative.
+busy() { [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]; }
+who() { ss -ltnpH "sport = :$1" 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | cut -d'"' -f2; }
+HTTPS_PORT=443; HTTP_PORT=80
+if busy 443; then
+  OWNER=$(who 443)
+  for p in 8443 9443 10443; do busy $p || { HTTPS_PORT=$p; break; }; done
+  echo "    Port 443 is used by another program (${OWNER:-unknown}), using port $HTTPS_PORT instead"
+fi
+if busy 80; then
+  for p in 8080 8081 8880; do busy $p || { HTTP_PORT=$p; break; }; done
+fi
+GLOBAL=""
+if [ "$HTTPS_PORT" != 443 ] || [ "$HTTP_PORT" != 80 ]; then
+  GLOBAL=$(printf '{\n\thttp_port %s\n\thttps_port %s\n}' "$HTTP_PORT" "$HTTPS_PORT")
+  [ -n "$DOMAIN" ] && echo "    WARNING: Let's Encrypt needs ports 80 and 443 free for a domain certificate."
+fi
+SUFFIX=""; [ "$HTTPS_PORT" != 443 ] && SUFFIX=":$HTTPS_PORT"
+if [ -z "$DOMAIN" ] && [ -n "$SUFFIX" ]; then
+  SITE=$(echo "$SITE" | sed -E "s#(https://[0-9.]+|https://localhost)#\1$SUFFIX#g")
+fi
 cat > /etc/caddy/Caddyfile <<EOF
 # wmtool - Claudetoons watermark remover
+$GLOBAL
 $SITE {
 	$TLS
 	encode gzip
@@ -151,17 +174,24 @@ $SITE {
 	}
 }
 EOF
-systemctl enable --now caddy >/dev/null
-systemctl reload caddy || systemctl restart caddy
+if ! caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/tmp/wmtool-caddy-check.log 2>&1; then
+  echo "Caddy config problem:"; tail -5 /tmp/wmtool-caddy-check.log; exit 1
+fi
+systemctl enable caddy >/dev/null 2>&1 || true
+if ! systemctl restart caddy; then
+  echo; echo "Caddy (HTTPS) failed to start. Its last messages:"
+  journalctl -u caddy -n 30 --no-pager -o cat 2>/dev/null | grep -iE "error|bind|address|permission" | tail -8
+  echo "Please send a screenshot of this to Claude."; exit 1
+fi
 
 if command -v ufw >/dev/null && [[ "$(ufw status 2>/dev/null)" == *"Status: active"* ]]; then
-  ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null
+  ufw allow "$HTTP_PORT/tcp" >/dev/null; ufw allow "$HTTPS_PORT/tcp" >/dev/null
 fi
 
 sleep 2
 if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null; then
   echo
-  echo "Done. Open: ${DOMAIN:+https://$DOMAIN}${DOMAIN:-https://$IP}"
+  echo "Done. Open: ${DOMAIN:+https://$DOMAIN$SUFFIX}${DOMAIN:-https://$IP$SUFFIX}"
   [ -z "$DOMAIN" ] && echo "(The page also answers on: $SITE)"
   [ -z "$DOMAIN" ] && echo "(No domain given, so the browser will warn about the certificate once; choose 'Advanced > Proceed'.)"
   echo "Command line:  wmtool clean input.mp4 [output.mp4] [--logo]"
