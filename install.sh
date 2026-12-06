@@ -102,8 +102,14 @@ systemctl restart wmtool
 
 echo "==> HTTPS (Caddy)"
 if [ -z "$DOMAIN" ]; then
-  IP=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
-  SITE="https://$IP"; TLS="tls internal"
+  # serve HTTPS on every local IPv4 address (home/LAN servers) plus the public IP if there is one
+  IPS=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' || true)
+  PUB=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)
+  IP=$(echo "$IPS" | head -1)
+  SITE=""
+  for a in $IPS $PUB; do case ",$SITE," in *"https://$a,"*) ;; *) SITE="${SITE:+$SITE, }https://$a";; esac; done
+  [ -n "$SITE" ] || SITE="https://localhost"
+  TLS="tls internal"
 else
   SITE="$DOMAIN"; TLS=""
 fi
@@ -136,7 +142,8 @@ fi
 sleep 2
 if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null; then
   echo
-  echo "Done. Open: $SITE"
+  echo "Done. Open: ${DOMAIN:+https://$DOMAIN}${DOMAIN:-https://$IP}"
+  [ -z "$DOMAIN" ] && echo "(The page also answers on: $SITE)"
   [ -z "$DOMAIN" ] && echo "(No domain given, so the browser will warn about the certificate once; choose 'Advanced > Proceed'.)"
   echo "Command line:  wmtool clean input.mp4 [output.mp4] [--logo]"
 else
